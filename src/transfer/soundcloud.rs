@@ -149,7 +149,7 @@ impl Client {
         let done = AtomicUsize::new(ready_init);
         on_progress(ready_init, total);
 
-       let chunks: Vec<Vec<u64>> = missing.chunks(50).map(|c| c.to_vec()).collect();
+        let chunks: Vec<Vec<u64>> = missing.chunks(50).map(|c| c.to_vec()).collect();
         let hydrated_batches: Vec<Vec<Value>> = stream::iter(chunks)
             .map(|chunk| async move {
                 let ids = chunk.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
