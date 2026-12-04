@@ -1,0 +1,45 @@
+name: Build Windows Installer
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check i18n keys
+        run: cargo test --locked i18n
+
+      - name: Build release exe
+        run: cargo build --release --locked
+
+      - name: Build Windows Setup Installer
+        shell: pwsh
+        run: |
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            $path = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (-not (Test-Path $path)) { choco install innosetup -y }
+            & $path installer\ytm-rs.iss
+          } else {
+            iscc installer\ytm-rs.iss
+          }
+
+      - name: Upload Installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: ytm-rs-setup-windows-x64
+          path: installer/Output/ytm-rs-setup-*.exe
+          if-no-files-found: error
