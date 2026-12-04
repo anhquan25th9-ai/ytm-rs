@@ -149,17 +149,18 @@ impl Client {
         let done = AtomicUsize::new(ready_init);
         on_progress(ready_init, total);
 
-        let chunks: Vec<Vec<u64>> = missing.chunks(50).map(|c| c.to_vec()).collect();
+       let chunks: Vec<Vec<u64>> = missing.chunks(50).map(|c| c.to_vec()).collect();
         let hydrated_batches: Vec<Vec<Value>> = stream::iter(chunks)
             .map(|chunk| async move {
                 let ids = chunk.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
                 let v = self.get_json(&format!("{API}/tracks"), &[("ids", ids.as_str())]).await?;
-                let list = v.as_array().cloned().unwrap_or_default();
-                let n = list.len();
-                on_progress(done.fetch_add(n, Ordering::Relaxed) + n, total);
-                Ok::<_, anyhow::Error>(list)
+                Ok::<_, anyhow::Error>(v.as_array().cloned().unwrap_or_default())
             })
             .buffer_unordered(4)
+            .inspect_ok(|list| {
+                let n = list.len();
+                on_progress(done.fetch_add(n, Ordering::Relaxed) + n, total);
+            })
             .try_collect()
             .await?;
 
