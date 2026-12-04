@@ -4,7 +4,7 @@
 //! captured by the SoundCloud sign-in window, it reads the user's playlists, private
 //! playlists and Liked Tracks.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -76,14 +76,11 @@ impl Client {
             req = req.query(extra_query);
         }
         if let Some(tok) = &self.oauth_token {
-            req = req.header("Authorization", format!("OAuth {tok}"));
+            req = req.header("Authorization", format!("OAuth {}", tok.trim().trim_matches('"')));
         }
         let resp = req.send().await?;
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
             bail!(SignedOut);
-        }
-        if resp.status() == reqwest::StatusCode::NOT_FOUND {
-            bail!(crate::tr!("transfer-error-sc-playlist-not-found"));
         }
         Ok(resp.error_for_status()?.json().await?)
     }
@@ -91,28 +88,70 @@ impl Client {
     /// The signed-in user's name and their playlists, Liked Songs first.
     pub async fn account(&self) -> Result<Account> {
         let me = self.get_json(&format!("{API}/me"), &[]).await?;
+        let user_id = me["id"].as_u64().context("SoundCloud returned no user id")?;
         let name = me["username"].as_str().unwrap_or_default().to_owned();
         let likes_count = me["likes_count"].as_u64().map(|c| c as usize);
 
-        let mut library = Vec::new();
-        library.push(Entry {
+        let mut library = vec![Entry {
             source: Source::Liked,
             name: crate::tr!("transfer-liked-songs").to_owned(),
             owner: String::new(),
             count: likes_count,
             art: None,
-        });
+        }];
+        let mut seen = HashSet::new();
 
-        let mut next = Some(format!("{API}/me/playlists?limit=50&linked_partitioning=1"));
-        while let Some(url) = next.take() {
-            let page = self.get_json(&url, &[]).await?;
-            for pl in page["collection"].as_array().into_iter().flatten() {
-                if let Some(entry) = parse_entry(pl) {
-                    library.push(entry);
+        // User-created playlists (fall back to playlists_without_albums if needed).
+        let owned_starts = [
+            format!("{API}/users/{user_id}/playlists?limit=50&linked_partitioning=1"),
+            format!("{API}/users/{user_id}/playlists_without_albums?limit=50&linked_partitioning=1"),
+        ];
+        for start in owned_starts {
+            let mut next = Some(start);
+            let mut ok_any = false;
+            while let Some(url) = next.take() {
+                match self.get_json(&url, &[]).await {
+                    Ok(page) => {
+                        ok_any = true;
+                        for pl in page["collection"].as_array().into_iter().flatten() {
+                            if let Some(entry) = parse_entry(pl) && seen.insert(entry.source.key().to_owned()) {
+                                library.push(entry);
+                            }
+                        }
+                        next = page["next_href"].as_str().map(str::to_owned);
+                    }
+                    Err(e) if e.is::<SignedOut>() => return Err(e),
+                    Err(e) => {
+                        log::warn!("soundcloud owned playlists: {e:#}");
+                        break;
+                    }
                 }
             }
-            next = page["next_href"].as_str().map(str::to_owned);
+            if ok_any {
+                break;
+            }
         }
+
+        // Liked playlists.
+        let mut next = Some(format!("{API}/users/{user_id}/playlist_likes?limit=50&linked_partitioning=1"));
+        while let Some(url) = next.take() {
+            match self.get_json(&url, &[]).await {
+                Ok(page) => {
+                    for item in page["collection"].as_array().into_iter().flatten() {
+                        if let Some(entry) = parse_entry(&item["playlist"]) && seen.insert(entry.source.key().to_owned()) {
+                            library.push(entry);
+                        }
+                    }
+                    next = page["next_href"].as_str().map(str::to_owned);
+                }
+                Err(e) if e.is::<SignedOut>() => return Err(e),
+                Err(e) => {
+                    log::warn!("soundcloud liked playlists: {e:#}");
+                    break;
+                }
+            }
+        }
+
         Ok(Account { name, library })
     }
 
@@ -123,13 +162,24 @@ impl Client {
     }
 
     async fn fetch_playlist_raw(&self, id_or_url: &str) -> Result<Value> {
-        if id_or_url.bytes().all(|b| b.is_ascii_digit()) {
+        let res = if id_or_url.bytes().all(|b| b.is_ascii_digit()) {
             self.get_json(&format!("{API}/playlists/{id_or_url}"), &[]).await
         } else {
-            let resolved = self.get_json(&format!("{API}/resolve"), &[("url", id_or_url)]).await?;
-            ensure!(resolved["kind"] == "playlist", crate::tr!("transfer-error-not-soundcloud-playlist"));
-            Ok(resolved)
-        }
+            match self.get_json(&format!("{API}/resolve"), &[("url", id_or_url)]).await {
+                Ok(resolved) => {
+                    ensure!(resolved["kind"] == "playlist", crate::tr!("transfer-error-not-soundcloud-playlist"));
+                    Ok(resolved)
+                }
+                Err(e) => Err(e),
+            }
+        };
+        res.map_err(|e| {
+            if e.downcast_ref::<reqwest::Error>().and_then(reqwest::Error::status) == Some(reqwest::StatusCode::NOT_FOUND) {
+                anyhow::anyhow!(crate::tr!("transfer-error-sc-playlist-not-found"))
+            } else {
+                e
+            }
+        })
     }
 
     /// The whole playlist, hydrating track stubs that only carry an ID.
