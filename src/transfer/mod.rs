@@ -24,7 +24,7 @@ use crate::ytmapi::Api;
 use spotify::{Source, Track};
 
 /// Which music service the transfer reads from.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Service {
     Spotify,
     SoundCloud,
