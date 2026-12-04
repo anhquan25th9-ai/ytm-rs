@@ -1,4 +1,4 @@
-//! "Sign in with Google" and "Sign in to Spotify" windows.
+//! "Sign in with Google", "Sign in to Spotify" and "Sign in to SoundCloud" windows.
 //!
 //! Opens the service's normal sign-in page in the system webview (WebView2 on Windows,
 //! WKWebView on macOS, WebKitGTK on Linux), waits until the flow lands on the app's
@@ -23,6 +23,8 @@ pub enum Site {
     Google,
     /// open.spotify.com, for the Spotify transfer.
     Spotify,
+    /// soundcloud.com, for the SoundCloud transfer.
+    SoundCloud,
 }
 
 impl Site {
@@ -30,6 +32,7 @@ impl Site {
         match self {
             Site::Google => FLAG,
             Site::Spotify => SPOTIFY_FLAG,
+            Site::SoundCloud => SOUNDCLOUD_FLAG,
         }
     }
 
@@ -37,6 +40,7 @@ impl Site {
         match self {
             Site::Google => crate::tr!("login-youtube"),
             Site::Spotify => crate::tr!("transfer-sign-in-spotify"),
+            Site::SoundCloud => crate::tr!("transfer-sign-in-soundcloud"),
         }
     }
 
@@ -44,6 +48,7 @@ impl Site {
         match self {
             Site::Google => "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F",
             Site::Spotify => "https://accounts.spotify.com/en/login?continue=https%3A%2F%2Fopen.spotify.com%2F",
+            Site::SoundCloud => "https://soundcloud.com/signin",
         }
     }
 
@@ -52,6 +57,7 @@ impl Site {
         match self {
             Site::Google => "https://music.youtube.com/",
             Site::Spotify => "https://open.spotify.com/",
+            Site::SoundCloud => "https://soundcloud.com/",
         }
     }
 
@@ -60,12 +66,13 @@ impl Site {
         match self {
             Site::Google => "SAPISID",
             Site::Spotify => "sp_dc",
+            Site::SoundCloud => "oauth_token",
         }
     }
 }
 
 pub enum Outcome {
-    /// Google: the `Cookie` header value for youtube.com. Spotify: the `sp_dc` cookie's value.
+    /// Google: the `Cookie` header value for youtube.com. Spotify: `sp_dc`. SoundCloud: `oauth_token`.
     Cookie(String),
     Cancelled,
     Failed(String),
@@ -78,6 +85,7 @@ const SAFARI_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWe
 /// Command-line flags that make the binary run only a sign-in window.
 pub const FLAG: &str = "--login";
 pub const SPOTIFY_FLAG: &str = "--login-spotify";
+pub const SOUNDCLOUD_FLAG: &str = "--login-soundcloud";
 
 /// Show the sign-in window in a child process; `done` is called exactly once.
 pub fn spawn(site: Site, profile_dir: PathBuf, done: impl FnOnce(Outcome) + Send + 'static) {
@@ -340,10 +348,10 @@ fn run(site: Site, profile_dir: PathBuf) -> anyhow::Result<Outcome> {
             Event::UserEvent(()) => match cookies_for(&webview, site.home()) {
                 Ok(cookies) => {
                     // Landing there while signed out also fires this; only a signed-in
-                    // session has the session cookie (SAPISID, sp_dc).
+                    // session has the session cookie (SAPISID, sp_dc, oauth_token).
                     if let Some(c) = cookies.iter().find(|c| c.name() == site.session_cookie()) {
                         outcome = Outcome::Cookie(match site {
-                            Site::Spotify => c.value().to_owned(),
+                            Site::Spotify | Site::SoundCloud => c.value().to_owned(),
                             Site::Google => cookies.iter().map(|c| format!("{}={}", c.name(), c.value())).collect::<Vec<_>>().join("; "),
                         });
                         *flow = ControlFlow::Exit;
