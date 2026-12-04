@@ -88,7 +88,7 @@ pub enum Page {
     Playlist(String),
     Artist(String),
     Settings,
-    /// Transfer from Spotify.
+    /// Transfer from Spotify or SoundCloud.
     Transfer,
     /// Listen together.
     Jam,
@@ -323,7 +323,7 @@ pub enum Action {
     Mini(bool),
     /// Play/pause what's already loaded (a card's button on the playing item).
     TogglePlay,
-    /// A song chosen on the search page as the Spotify transfer's match.
+    /// A song chosen on the search page as the transfer's match.
     TransferPick(Track),
 }
 
@@ -901,6 +901,11 @@ pub struct App {
     /// The Spotify transfer, running on the network runtime.
     transfer: Arc<crate::transfer::Transfer>,
     xfer: transfer::Setup,
+    /// The SoundCloud transfer, running on the network runtime.
+    sc_transfer: Arc<crate::transfer::Transfer>,
+    sc_xfer: transfer::Setup,
+    /// Which transfer service the Transfer page currently displays.
+    active_transfer: crate::transfer::Service,
     /// Recognize song (Shazam): what it's doing or found.
     recognize: Arc<crate::recognize::Recognizer>,
     /// It paused our playback to listen; play again once it has.
@@ -1080,6 +1085,10 @@ impl App {
         let transfer_handle = {
             let b = backend.clone();
             crate::transfer::Transfer::new(backend.data_dir(), Arc::new(move || b.wake()))
+        };
+        let sc_transfer_handle = {
+            let b = backend.clone();
+            crate::transfer::Transfer::new_for(crate::transfer::Service::SoundCloud, backend.data_dir(), Arc::new(move || b.wake()))
         };
         let hotkeys = hotkeys::State::new(backend.data_dir());
         let mut app = Self {
@@ -1403,6 +1412,9 @@ impl App {
             signing_in: Default::default(),
             transfer: transfer_handle,
             xfer: Default::default(),
+            sc_transfer: sc_transfer_handle,
+            sc_xfer: Default::default(),
+            active_transfer: crate::transfer::Service::Spotify,
             recognize: crate::recognize::Recognizer::new(),
             recognizing: Default::default(),
             jam: Default::default(),
@@ -1459,6 +1471,10 @@ impl App {
             Ok("downloads") => app.go(Page::Library(LibTab::Downloads)),
             Ok("settings") => app.go(Page::Settings),
             Ok("transfer") => app.go(Page::Transfer),
+            Ok("transfer-soundcloud") => {
+                app.active_transfer = crate::transfer::Service::SoundCloud;
+                app.go(Page::Transfer);
+            }
             Ok("jam") => app.go(Page::Jam),
             Ok(p) if p.starts_with("album:") => app.go(Page::Album(p[6..].to_owned())),
             Ok(p) if p.starts_with("mood:") => app.go(Page::Mood(p[5..].to_owned())),
@@ -1641,6 +1657,7 @@ impl App {
         // Choosing a transfer match lasts while searching; any other page ends it.
         if !matches!(self.page, Page::Search(_)) {
             self.xfer.picking = None;
+            self.sc_xfer.picking = None;
         }
         if let Some(id) = self.page_list().map(str::to_owned) {
             self.lists.move_to_front(&id);
