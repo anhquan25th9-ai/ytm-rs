@@ -1,6 +1,7 @@
-//! The Spotify transfer: its page (pick, running, review, done), the Settings section
-//! that opens it, and the sidebar card that follows it while you browse.
+//! The Spotify and SoundCloud transfers: the page (pick, running, review, done),
+//! the Settings section that opens them, and the sidebar card that follows them while you browse.
 
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use egui::{Align2, Color32, Rect, RichText, Sense, Ui, pos2, vec2};
@@ -11,10 +12,12 @@ use super::{Action, App, LibTab, Page};
 use crate::model::{Target, Thumb, Track as YtTrack};
 use crate::theme::{self, icon};
 use crate::transfer::spotify::{Entry, Source, Track};
-use crate::transfer::{Account, Decision, Dest, Job, Phase, Search, is_likes};
+use crate::transfer::{Account, Decision, Dest, Job, Phase, Search, Service, is_likes};
 
 /// Spotify's green, for its badge.
 const SPOTIFY: Color32 = Color32::from_rgb(30, 215, 96);
+/// SoundCloud's orange, for its badge.
+const SOUNDCLOUD: Color32 = Color32::from_rgb(255, 85, 0);
 
 /// What's being set up on the start screen (kept while browsing elsewhere).
 #[derive(Default)]
@@ -63,6 +66,93 @@ enum Tab {
     Missing,
 }
 
+fn xfer_handle(app: &App, service: Service) -> Arc<crate::transfer::Transfer> {
+    match service {
+        Service::Spotify => app.transfer.clone(),
+        Service::SoundCloud => app.sc_transfer.clone(),
+    }
+}
+
+fn setup_mut(app: &mut App, service: Service) -> &mut Setup {
+    match service {
+        Service::Spotify => &mut app.xfer,
+        Service::SoundCloud => &mut app.sc_xfer,
+    }
+}
+
+fn setup_ref(app: &App, service: Service) -> &Setup {
+    match service {
+        Service::Spotify => &app.xfer,
+        Service::SoundCloud => &app.sc_xfer,
+    }
+}
+
+fn title_of(s: Service) -> &'static str {
+    match s {
+        Service::Spotify => crate::tr!("transfer-title"),
+        Service::SoundCloud => crate::tr!("transfer-sc-title"),
+    }
+}
+
+fn short_title_of(s: Service) -> &'static str {
+    match s {
+        Service::Spotify => crate::tr!("transfer-short-title"),
+        Service::SoundCloud => crate::tr!("transfer-sc-short-title"),
+    }
+}
+
+fn account_label(s: Service) -> &'static str {
+    match s {
+        Service::Spotify => crate::tr!("transfer-spotify-account"),
+        Service::SoundCloud => crate::tr!("transfer-sc-account"),
+    }
+}
+
+fn sign_in_label(s: Service) -> &'static str {
+    match s {
+        Service::Spotify => crate::tr!("transfer-sign-in-spotify"),
+        Service::SoundCloud => crate::tr!("transfer-sign-in-soundcloud"),
+    }
+}
+
+fn from_service(s: Service, name: &str) -> String {
+    match s {
+        Service::Spotify => crate::tr!("transfer-from-spotify", name = name),
+        Service::SoundCloud => crate::tr!("transfer-from-soundcloud", name = name),
+    }
+}
+
+fn link_hint(s: Service) -> &'static str {
+    match s {
+        Service::Spotify => "https://open.spotify.com/playlist/…",
+        Service::SoundCloud => "https://soundcloud.com/user/sets/…",
+    }
+}
+
+fn start_service_sign_in(app: &mut App, ctx: &egui::Context, service: Service) {
+    if service == Service::Spotify {
+        app.start_spotify_sign_in(ctx);
+        return;
+    }
+    let xfer = xfer_handle(app, service);
+    if xfer.signing_in.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let backend = app.backend.clone();
+    let profile = xfer.spotify_profile();
+    crate::login::spawn(service.login_site(), profile, move |outcome| {
+        xfer.signing_in.store(false, Ordering::Relaxed);
+        match outcome {
+            crate::login::Outcome::Cookie(c) => xfer.set_cookie(Some(c), &backend),
+            crate::login::Outcome::Cancelled => {}
+            crate::login::Outcome::Failed(e) => {
+                backend.report_error(crate::tr!("login-failed", error = e));
+            }
+        }
+        backend.wake();
+    });
+}
+
 fn spotify_thumbs(art: &Option<String>) -> Vec<Thumb> {
     art.iter().map(|u| Thumb { url: u.clone(), width: 64, height: 64 }).collect()
 }
@@ -85,6 +175,23 @@ fn badge(ui: &Ui, rect: Rect) {
             })
             .collect();
         ui.painter().add(egui::Shape::line(pts, egui::Stroke::new((2.3 - 0.25 * i as f32) * s, ink)));
+    }
+}
+
+/// Service badge: Spotify green arcs or SoundCloud orange waveform bars.
+fn service_badge(ui: &Ui, rect: Rect, service: Service) {
+    match service {
+        Service::Spotify => badge(ui, rect),
+        Service::SoundCloud => {
+            ui.painter().rect_filled(rect, rect.width() * 0.27, SOUNDCLOUD);
+            let s = rect.width() / 24.0;
+            let c = rect.center();
+            let ink = Color32::WHITE;
+            for (dx, h) in [(-6.0, 5.0), (-3.0, 9.0), (0.0, 12.0), (3.0, 8.0), (6.0, 5.5)] {
+                let bar = Rect::from_center_size(pos2(c.x + dx * s, c.y + 0.5 * s), vec2(2.0 * s, h * s));
+                ui.painter().rect_filled(bar, 1.0 * s, ink);
+            }
+        }
     }
 }
 
@@ -127,7 +234,7 @@ fn big_button(ui: &mut Ui, label: &str, accent: Color32, enabled: bool, width: f
 }
 
 fn breadcrumb(app: &mut App, ui: &mut Ui) {
-    let g = widgets::galley(ui, &[crate::tr!("settings-title"), crate::tr!("settings-connections"), crate::tr!("transfer-title")].join(" › "), theme::regular(13.0), theme::text_dim(), 400.0);
+    let g = widgets::galley(ui, &[crate::tr!("settings-title"), crate::tr!("settings-connections"), title_of(app.active_transfer)].join(" › "), theme::regular(13.0), theme::text_dim(), 400.0);
     let (rect, resp) = ui.allocate_exact_size(g.size(), Sense::click());
     let resp = named(resp, crate::tr!("transfer-back-settings")).on_hover_cursor(egui::CursorIcon::PointingHand);
     let c = if resp.hovered() { theme::text() } else { theme::text_dim() };
@@ -170,7 +277,8 @@ fn fmt_secs(s: u64) -> String {
 // --------------------------------------------------------------------- the page
 
 pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
-    let xfer = app.transfer.clone();
+    let service = app.active_transfer;
+    let xfer = xfer_handle(app, service);
     xfer.ensure_account(&app.backend);
     let avail = ui.available_width();
     let w = avail.min(1080.0);
@@ -181,9 +289,10 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
             let guard = xfer.job.lock().unwrap();
             let phase = guard.as_ref().map(|j| j.phase.clone());
             drop(guard);
+            let reviewing = setup_ref(app, service).reviewing;
             match phase {
                 None => setup(app, ui),
-                Some(Phase::Review) if app.xfer.reviewing => review(app, ui),
+                Some(Phase::Review) if reviewing => review(app, ui),
                 Some(Phase::Done) => done(app, ui),
                 Some(Phase::Failed(e)) => failed(app, ui, &e),
                 Some(_) => running(app, ui, now),
@@ -195,16 +304,17 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
 // ---------------------------------------------------------------- 1. pick what to copy
 
 fn setup(app: &mut App, ui: &mut Ui) {
-    let xfer = app.transfer.clone();
+    let service = app.active_transfer;
+    let xfer = xfer_handle(app, service);
     let accent = app.accent_color();
     ui.add_space(6.0);
     breadcrumb(app, ui);
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::hover());
-        badge(ui, r);
+        service_badge(ui, r, service);
         ui.add_space(6.0);
-        ui.label(RichText::new(crate::tr!("transfer-title")).font(theme::bold(30.0)).color(theme::text()));
+        ui.label(RichText::new(title_of(service)).font(theme::bold(30.0)).color(theme::text()));
     });
     ui.add_space(4.0);
     dim(ui, crate::tr!("transfer-intro"));
@@ -239,8 +349,8 @@ fn setup(app: &mut App, ui: &mut Ui) {
                 }
             });
         });
-        if !app.xfer.dev && super::dev_var("YTM_TRANSFER_START") == Some("resume") {
-            app.xfer.dev = true;
+        if !setup_ref(app, service).dev && super::dev_var("YTM_TRANSFER_START") == Some("resume") {
+            setup_mut(app, service).dev = true;
             go = Some(true);
         }
         match go {
@@ -257,14 +367,15 @@ fn setup(app: &mut App, ui: &mut Ui) {
         _ => &[],
     };
     // The pasted link, once looked up, is a choice like the library's.
+    let link_text = setup_ref(app, service).link.clone();
     let link_entry = {
-        if !app.xfer.link.trim().is_empty() {
-            xfer.look_up(&app.backend, &app.xfer.link);
+        if !link_text.trim().is_empty() {
+            xfer.look_up(&app.backend, &link_text);
         }
-        xfer.lookup.lock().unwrap().clone().filter(|(l, _)| *l == app.xfer.link.trim())
+        xfer.lookup.lock().unwrap().clone().filter(|(l, _)| *l == link_text.trim())
     };
     let pasted = link_entry.as_ref().and_then(|(_, r)| r.as_ref()?.as_ref().ok().cloned());
-    let chosen: Option<Entry> = match &app.xfer.picked {
+    let chosen: Option<Entry> = match &setup_ref(app, service).picked {
         Some(s) => library.iter().chain(pasted.iter()).find(|e| &e.source == s).cloned(),
         None => None,
     };
@@ -287,13 +398,13 @@ fn setup(app: &mut App, ui: &mut Ui) {
                         let row = 64.0 + ui.spacing().item_spacing.y;
                         let h = row * library.len().min(5) as f32 - ui.spacing().item_spacing.y;
                         egui::ScrollArea::vertical()
-                            .id_salt("xfer-library")
+                            .id_salt(("xfer-library", service))
                             .auto_shrink([false, true])
                             .min_scrolled_height(h)
                             .max_height(h)
                             .show_rows(ui, 64.0, library.len(), |ui, range| {
                                 for e in &library[range] {
-                                    source_row(app, ui, e, chosen.as_ref().is_some_and(|c| c.source == e.source), accent);
+                                    source_row(app, ui, service, e, chosen.as_ref().is_some_and(|c| c.source == e.source), accent);
                                 }
                             });
                     }
@@ -315,15 +426,15 @@ fn setup(app: &mut App, ui: &mut Ui) {
                 let inner = rect.shrink2(vec2(14.0, 4.0));
                 let edit = ui.put(
                     inner,
-                    egui::TextEdit::singleline(&mut app.xfer.link)
-                        .hint_text(RichText::new("https://open.spotify.com/playlist/…").color(theme::text_faint()))
+                    egui::TextEdit::singleline(&mut setup_mut(app, service).link)
+                        .hint_text(RichText::new(link_hint(service)).color(theme::text_faint()))
                         .font(theme::regular(14.0))
                         .frame(egui::Frame::NONE)
                         .align(egui::Align2::LEFT_CENTER)
                         .desired_width(inner.width()),
                 );
                 if edit.changed() {
-                    app.xfer.picked = None;
+                    setup_mut(app, service).picked = None;
                 }
                 match &link_entry {
                     Some((_, None)) => {
@@ -339,7 +450,7 @@ fn setup(app: &mut App, ui: &mut Ui) {
                     }
                     Some((_, Some(Ok(e)))) => {
                         ui.add_space(8.0);
-                        source_row(app, ui, e, chosen.as_ref().is_some_and(|c| c.source == e.source), accent);
+                        source_row(app, ui, service, e, chosen.as_ref().is_some_and(|c| c.source == e.source), accent);
                     }
                     None => {}
                 }
@@ -348,14 +459,14 @@ fn setup(app: &mut App, ui: &mut Ui) {
         } else {
             settings_card(ui, |ui| {
                 ui.add_space(14.0);
-                small_caps(ui, 2, crate::tr!("transfer-spotify-account"));
-                spotify_account_row(app, ui, &account, true);
+                small_caps(ui, 2, account_label(service));
+                account_row(app, ui, service, &account, true);
                 ui.add_space(10.0);
             });
             ui.add_space(gap);
             settings_card(ui, |ui| {
                 ui.add_space(14.0);
-                destination(app, ui, chosen.as_ref(), accent);
+                destination(app, ui, service, chosen.as_ref(), accent);
                 ui.add_space(14.0);
             });
             ui.add_space(gap);
@@ -396,25 +507,27 @@ fn setup(app: &mut App, ui: &mut Ui) {
         body(ui, 1);
     }
     // Dev hook: YTM_TRANSFER_START=liked|playlist starts as soon as something is chosen.
-    if !app.xfer.dev
+    if !setup_ref(app, service).dev
         && let Some(how) = super::dev_var("YTM_TRANSFER_START")
         && chosen.is_some()
     {
-        app.xfer.dev = true;
-        app.xfer.to_liked = how == "liked";
+        let st = setup_mut(app, service);
+        st.dev = true;
+        st.to_liked = how == "liked";
         start = true;
     }
     if start && let Some(c) = chosen {
         // (YTM_TRANSFER_START=liked tests Liked Music with any playlist.)
-        let liked = app.xfer.to_liked && (likes_like(&c) || super::dev_var("YTM_TRANSFER_START") == Some("liked"));
-        let dest = if liked { Dest::Liked } else { Dest::Playlist(app.xfer.name.trim().to_owned()) };
+        let liked = setup_ref(app, service).to_liked && (likes_like(&c) || super::dev_var("YTM_TRANSFER_START") == Some("liked"));
+        let dest = if liked { Dest::Liked } else { Dest::Playlist(setup_ref(app, service).name.trim().to_owned()) };
         xfer.start(&app.backend, c.source.clone(), dest, false);
-        app.xfer.tab = Tab::All;
-        app.xfer.pick = None;
-        app.xfer.focus = None;
-        app.xfer.scrolled_to = None;
-        app.xfer.show_matched = false;
-        app.xfer.seen = None;
+        let st = setup_mut(app, service);
+        st.tab = Tab::All;
+        st.pick = None;
+        st.focus = None;
+        st.scrolled_to = None;
+        st.show_matched = false;
+        st.seen = None;
     }
 }
 
@@ -423,7 +536,7 @@ fn likes_like(e: &Entry) -> bool {
     e.source == Source::Liked || is_likes(&e.name)
 }
 
-fn source_row(app: &mut App, ui: &mut Ui, e: &Entry, selected: bool, accent: Color32) {
+fn source_row(app: &mut App, ui: &mut Ui, service: Service, e: &Entry, selected: bool, accent: Color32) {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 64.0), Sense::click());
     if !ui.is_rect_visible(rect) {
         return;
@@ -456,14 +569,15 @@ fn source_row(app: &mut App, ui: &mut Ui, e: &Entry, selected: bool, accent: Col
     text_at(ui, pos2(x, rect.center().y + 2.0), &meta, theme::regular(13.0), theme::text_dim(), tw);
     radio(ui, pos2(rect.right() - 22.0, rect.center().y), s, accent);
     if resp.clicked() {
-        app.xfer.picked = Some(e.source.clone());
+        setup_mut(app, service).picked = Some(e.source.clone());
     }
 }
 
-fn spotify_account_row(app: &mut App, ui: &mut Ui, account: &Account, compact: bool) {
-    let xfer = app.transfer.clone();
+fn account_row(app: &mut App, ui: &mut Ui, service: Service, account: &Account, compact: bool) {
+    let xfer = xfer_handle(app, service);
     let busy = xfer.signing_in.load(Ordering::Relaxed);
     let (mut sign_in, mut sign_out) = (false, false);
+    let acct_title = account_label(service);
     let (title, desc) = match account {
         Account::SignedIn { name, .. } if compact => (
             if name.is_empty() { crate::tr!("status-signed-in").to_owned() } else { name.clone() },
@@ -471,12 +585,12 @@ fn spotify_account_row(app: &mut App, ui: &mut Ui, account: &Account, compact: b
         ),
         Account::SignedIn { name, .. } => {
             let who = if name.is_empty() { crate::tr!("status-signed-in").to_owned() } else { crate::tr!("transfer-signed-in-as", name = name.as_str()) };
-            (crate::tr!("transfer-spotify-account").to_owned(), format!("{who}. {}", if cfg!(windows) { crate::tr!("transfer-credential-storage") } else { crate::tr!("transfer-credential-storage-system") }))
+            (acct_title.to_owned(), format!("{who}. {}", if cfg!(windows) { crate::tr!("transfer-credential-storage") } else { crate::tr!("transfer-credential-storage-system") }))
         }
-        Account::Unknown | Account::Loading => (crate::tr!("transfer-spotify-account").to_owned(), crate::tr!("transfer-checking-sign-in").to_owned()),
+        Account::Unknown | Account::Loading => (acct_title.to_owned(), crate::tr!("transfer-checking-sign-in").to_owned()),
         Account::SignedOut if compact => (crate::tr!("settings-not-signed-in").to_owned(), crate::tr!("transfer-private-sign-in").to_owned()),
-        Account::SignedOut => (crate::tr!("transfer-spotify-account").to_owned(), format!("{}. {}", crate::tr!("settings-not-signed-in"), crate::tr!("transfer-private-sign-in"))),
-        Account::Failed(e) => (crate::tr!("transfer-spotify-account").to_owned(), e.clone()),
+        Account::SignedOut => (acct_title.to_owned(), format!("{}. {}", crate::tr!("settings-not-signed-in"), crate::tr!("transfer-private-sign-in"))),
+        Account::Failed(e) => (acct_title.to_owned(), e.clone()),
     };
     let signed_in = matches!(account, Account::SignedIn { .. } | Account::Unknown | Account::Loading);
     setting_row(ui, &title, Some(&desc), |ui| {
@@ -485,7 +599,7 @@ fn spotify_account_row(app: &mut App, ui: &mut Ui, account: &Account, compact: b
         } else if signed_in {
             sign_out = pill(ui, if compact { crate::tr!("settings-change") } else { crate::tr!("settings-sign-out") }, None, false).clicked();
         } else {
-            sign_in = pill(ui, crate::tr!("transfer-sign-in-spotify"), None, true).clicked();
+            sign_in = pill(ui, sign_in_label(service), None, true).clicked();
         }
     });
     if busy {
@@ -493,26 +607,28 @@ fn spotify_account_row(app: &mut App, ui: &mut Ui, account: &Account, compact: b
     }
     if sign_out {
         xfer.set_cookie(None, &app.backend);
-        app.xfer.picked = None;
+        setup_mut(app, service).picked = None;
         // "Change" signs straight in again.
         if compact {
             sign_in = true;
         }
     }
     if sign_in {
-        app.start_spotify_sign_in(ui.ctx());
+        start_service_sign_in(app, ui.ctx(), service);
     }
 }
 
-fn destination(app: &mut App, ui: &mut Ui, chosen: Option<&Entry>, accent: Color32) {
+fn destination(app: &mut App, ui: &mut Ui, service: Service, chosen: Option<&Entry>, accent: Color32) {
     // The name follows the picked playlist until it's typed over.
     let src = chosen.map(|c| c.source.clone());
-    if app.xfer.name_for != src {
+    if setup_ref(app, service).name_for != src {
         if let Some(c) = chosen {
-            app.xfer.name = crate::tr!("transfer-from-spotify", name = c.name.as_str());
-            app.xfer.to_liked = likes_like(c);
+            let name = from_service(service, &c.name);
+            let st = setup_mut(app, service);
+            st.name = name;
+            st.to_liked = likes_like(c);
         }
-        app.xfer.name_for = src;
+        setup_mut(app, service).name_for = src;
     }
     let liked_offer = chosen.is_some_and(likes_like);
     if liked_offer {
@@ -523,7 +639,7 @@ fn destination(app: &mut App, ui: &mut Ui, chosen: Option<&Entry>, accent: Color
         ] {
             let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 62.0), Sense::click());
             let resp = named(resp, title).on_hover_cursor(egui::CursorIcon::PointingHand);
-            let on = theme::anim_bool(ui.ctx(), resp.id.with("on"), app.xfer.to_liked == to_liked, 0.15);
+            let on = theme::anim_bool(ui.ctx(), resp.id.with("on"), setup_ref(app, service).to_liked == to_liked, 0.15);
             let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12);
             ui.painter().rect_filled(rect, 10.0, theme::glass(0.03 * h + 0.05 * on));
             radio(ui, pos2(rect.left() + 18.0, rect.center().y), on, accent);
@@ -533,10 +649,10 @@ fn destination(app: &mut App, ui: &mut Ui, chosen: Option<&Entry>, accent: Color
             let pos = pos2(x, rect.top() + 31.0);
             widgets::galley_tipped(ui, pos, g, theme::text_dim(), desc);
             if resp.clicked() {
-                app.xfer.to_liked = to_liked;
+                setup_mut(app, service).to_liked = to_liked;
             }
         }
-        if app.xfer.to_liked {
+        if setup_ref(app, service).to_liked {
             return;
         }
         ui.add_space(10.0);
@@ -550,7 +666,7 @@ fn destination(app: &mut App, ui: &mut Ui, chosen: Option<&Entry>, accent: Color
     let inner = rect.shrink2(vec2(14.0, 4.0));
     ui.put(
         inner,
-        egui::TextEdit::singleline(&mut app.xfer.name)
+        egui::TextEdit::singleline(&mut setup_mut(app, service).name)
             .hint_text(RichText::new(crate::tr!("transfer-name-hint")).color(theme::text_faint()))
             .font(theme::regular(14.0))
             .frame(egui::Frame::NONE)
@@ -564,7 +680,8 @@ fn destination(app: &mut App, ui: &mut Ui, chosen: Option<&Entry>, accent: Color
 // ------------------------------------------------------------------- 2. running
 
 fn running(app: &mut App, ui: &mut Ui, _now: f64) {
-    let xfer = app.transfer.clone();
+    let service = app.active_transfer;
+    let xfer = xfer_handle(app, service);
     let accent = app.accent_color();
     let guard = xfer.job.lock().unwrap();
     let Some(job) = guard.as_ref() else { return };
@@ -720,16 +837,16 @@ fn running(app: &mut App, ui: &mut Ui, _now: f64) {
     stat_row(ui, &stats, accent);
     ui.add_space(16.0);
     if check {
-        app.xfer.reviewing = true;
+        setup_mut(app, service).reviewing = true;
     }
     if total == 0 {
         drop(guard);
-        apply_controls(app, pause, cancel, paused);
+        apply_controls(app, service, pause, cancel, paused);
         return;
     }
 
     // ---- filter tabs and the song list
-    let mut tab = app.xfer.tab;
+    let mut tab = setup_ref(app, service).tab;
     ui.horizontal(|ui| {
         for (t, label) in [
             (Tab::All, crate::tr!("transfer-all").to_owned()),
@@ -742,7 +859,7 @@ fn running(app: &mut App, ui: &mut Ui, _now: f64) {
             }
         }
     });
-    app.xfer.tab = tab;
+    setup_mut(app, service).tab = tab;
     ui.add_space(10.0);
     let rows: Vec<usize> = (0..total)
         .filter(|&i| match tab {
@@ -755,7 +872,7 @@ fn running(app: &mut App, ui: &mut Ui, _now: f64) {
     let mut acts = Vec::new();
     egui::Frame::new().fill(theme::glass_panel(0.04)).corner_radius(theme::panel_radius()).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        list_header(ui);
+        list_header(ui, service);
         if rows.is_empty() {
             ui.add_space(10.0);
             dim(ui, crate::tr!("nav-empty"));
@@ -768,15 +885,16 @@ fn running(app: &mut App, ui: &mut Ui, _now: f64) {
     });
     drop(guard);
     app.actions.extend(acts);
-    apply_controls(app, pause, cancel, paused);
+    apply_controls(app, service, pause, cancel, paused);
 }
 
-fn apply_controls(app: &mut App, pause: bool, cancel: bool, paused: bool) {
+fn apply_controls(app: &mut App, service: Service, pause: bool, cancel: bool, paused: bool) {
+    let xfer = xfer_handle(app, service);
     if pause {
-        app.transfer.set_paused(!paused);
+        xfer.set_paused(!paused);
     }
     if cancel {
-        app.transfer.cancel();
+        xfer.cancel();
         app.toast(crate::tr!("transfer-cancelled"));
     }
 }
@@ -804,7 +922,7 @@ fn stat_row(ui: &mut Ui, stats: &[(String, &str, bool)], accent: Color32) {
     });
 }
 
-/// Column positions of the song list: number, Spotify, arrow, YouTube Music, status.
+/// Column positions of the song list: number, source, arrow, YouTube Music, status.
 fn columns(rect: Rect) -> (f32, f32, f32, f32, f32) {
     let status_w = 140.0;
     let num = rect.left() + 8.0;
@@ -816,12 +934,13 @@ fn columns(rect: Rect) -> (f32, f32, f32, f32, f32) {
     (num, sp, arrow, yt, status.max(yt + 40.0))
 }
 
-fn list_header(ui: &mut Ui) {
+fn list_header(ui: &mut Ui, service: Service) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
     let (num, sp, _, yt, status) = columns(rect);
     let c = theme::text_faint();
     let f = theme::bold(11.0);
-    for (x, t) in [(num, "#"), (sp, "SPOTIFY"), (yt, "YOUTUBE MUSIC"), (status, &crate::tr!("settings-status").to_uppercase())] {
+    let src_col = if service == Service::SoundCloud { "SOUNDCLOUD" } else { "SPOTIFY" };
+    for (x, t) in [(num, "#"), (sp, src_col), (yt, "YOUTUBE MUSIC"), (status, &crate::tr!("settings-status").to_uppercase())] {
         ui.painter().text(pos2(x, rect.center().y), Align2::LEFT_CENTER, t, f.clone(), c);
     }
 }
@@ -881,14 +1000,15 @@ fn song_row(ui: &mut Ui, i: usize, sp: &Track, result: &Search, accent: Color32,
 // -------------------------------------------------------------------- 3. review
 
 fn review(app: &mut App, ui: &mut Ui) {
-    let xfer = app.transfer.clone();
+    let service = app.active_transfer;
+    let xfer = xfer_handle(app, service);
     let accent = app.accent_color();
     let guard = xfer.job.lock().unwrap();
     let Some(job) = guard.as_ref() else { return };
     let total = job.doubts.len();
     let left = job.doubts.iter().filter(|d| d.decision.is_none()).count();
     // The song on screen: one picked from the list, else the first not decided yet.
-    let Some(at) = app.xfer.focus.filter(|&k| k < total).or_else(|| job.current_doubt()) else { return };
+    let Some(at) = setup_ref(app, service).focus.filter(|&k| k < total).or_else(|| job.current_doubt()) else { return };
     let d = &job.doubts[at];
     let sp = &job.tracks[d.index];
     // The current pick: what the search chose (if anything), among the candidates.
@@ -898,7 +1018,7 @@ fn review(app: &mut App, ui: &mut Ui) {
         Some(Decision::Pick(k)) => Some(k),
         _ => None,
     };
-    let picked = app.xfer.pick.filter(|(k, _)| *k == at).map(|(_, c)| c).or(decided_pick).or(current);
+    let picked = setup_ref(app, service).pick.filter(|(k, _)| *k == at).map(|(_, c)| c).or(decided_pick).or(current);
     let query = match sp.artists.first() {
         Some(a) if !a.is_empty() => format!("{} {a}", sp.name),
         _ => sp.name.clone(),
@@ -946,34 +1066,36 @@ fn review(app: &mut App, ui: &mut Ui) {
         if wide {
             ui.vertical(|ui| {
                 ui.set_width(queue_w);
-                let card_h = if app.xfer.card_h > 0.0 { app.xfer.card_h } else { 560.0 };
+                let card_h = if setup_ref(app, service).card_h > 0.0 { setup_ref(app, service).card_h } else { 560.0 };
                 egui::Frame::new().fill(theme::glass_panel(0.04)).corner_radius(theme::panel_radius()).inner_margin(10).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     // The same height as the card beside it, whatever's in the list.
                     ui.set_height(card_h - 20.0);
                     let matched: Vec<usize> = (0..job.results.len()).filter(|&i| matches!(job.results[i], Search::Found(_))).collect();
+                    let show_matched = setup_ref(app, service).show_matched;
                     ui.horizontal(|ui| {
-                        if widgets::chip(ui, &numbered(crate::tr!("transfer-needs-review"), total), !app.xfer.show_matched).clicked() {
-                            app.xfer.show_matched = false;
+                        if widgets::chip(ui, &numbered(crate::tr!("transfer-needs-review"), total), !show_matched).clicked() {
+                            setup_mut(app, service).show_matched = false;
                         }
-                        if widgets::chip(ui, &numbered(crate::tr!("transfer-matched"), matched.len()), app.xfer.show_matched).clicked() {
-                            app.xfer.show_matched = true;
+                        if widgets::chip(ui, &numbered(crate::tr!("transfer-matched"), matched.len()), show_matched).clicked() {
+                            setup_mut(app, service).show_matched = true;
                         }
                     });
                     ui.add_space(8.0);
                     const ROW: f32 = 46.0;
                     let list_h = ui.available_height();
-                    let n = if app.xfer.show_matched { matched.len() } else { total };
-                    let mut area = egui::ScrollArea::vertical().id_salt(("xfer-queue", app.xfer.show_matched)).auto_shrink([false, false]).max_height(list_h);
+                    let show_matched = setup_ref(app, service).show_matched;
+                    let n = if show_matched { matched.len() } else { total };
+                    let mut area = egui::ScrollArea::vertical().id_salt(("xfer-queue", service, show_matched)).auto_shrink([false, false]).max_height(list_h);
                     // Keep the song on screen in view when it changes.
-                    if !app.xfer.show_matched && app.xfer.scrolled_to != Some(at) {
-                        app.xfer.scrolled_to = Some(at);
+                    if !show_matched && setup_ref(app, service).scrolled_to != Some(at) {
+                        setup_mut(app, service).scrolled_to = Some(at);
                         let spacing = ui.spacing().item_spacing.y;
                         area = area.vertical_scroll_offset((at as f32 * (ROW + spacing) - list_h / 2.0 + ROW / 2.0).max(0.0));
                     }
                     area.show_rows(ui, ROW, n, |ui, range| {
                         for r in range {
-                            let (i, mark, on) = if app.xfer.show_matched {
+                            let (i, mark, on) = if show_matched {
                                 let i = matched[r];
                                 (i, "", job.doubts.get(at).is_some_and(|d| d.index == i))
                             } else {
@@ -999,7 +1121,7 @@ fn review(app: &mut App, ui: &mut Ui) {
                                 ui.painter().text(pos2(rect.right() - 6.0, rect.center().y), Align2::RIGHT_CENTER, mark, theme::regular(12.0), theme::text_dim());
                             }
                             if resp.clicked() {
-                                if app.xfer.show_matched {
+                                if show_matched {
                                     edit = Some(i);
                                 } else {
                                     focus_to = Some(r);
@@ -1049,7 +1171,7 @@ fn review(app: &mut App, ui: &mut Ui) {
                 // put; longer lists scroll inside it.
                 let room = (ui.ctx().content_rect().height() - 560.0).clamp(52.0 * 3.5, 52.0 * 8.0);
                 egui::ScrollArea::vertical()
-                    .id_salt(("xfer-cands", at))
+                    .id_salt(("xfer-cands", service, at))
                     .auto_shrink([false, false])
                     .min_scrolled_height(room)
                     .max_height(room)
@@ -1069,7 +1191,7 @@ fn review(app: &mut App, ui: &mut Ui) {
                         }
                         for (k, c) in d.candidates.iter().enumerate() {
                             if candidate_row(ui, c, d.videos[k], current == Some(k), picked == Some(k), accent, &mut acts) {
-                                app.xfer.pick = Some((at, k));
+                                setup_mut(app, service).pick = Some((at, k));
                             }
                         }
                     });
@@ -1097,7 +1219,7 @@ fn review(app: &mut App, ui: &mut Ui) {
                 ui.add_space(14.0);
             });
         });
-        app.xfer.card_h = card.response.rect.height();
+        setup_mut(app, service).card_h = card.response.rect.height();
     });
     // After deciding, the next song still to check (after this one, then from the top).
     let next_open = |from: usize| (from + 1..total).chain(0..from).find(|&k| job.doubts[k].decision.is_none());
@@ -1105,57 +1227,71 @@ fn review(app: &mut App, ui: &mut Ui) {
     drop(guard);
     app.actions.extend(acts);
     if list {
-        app.xfer.reviewing = false;
+        setup_mut(app, service).reviewing = false;
         return;
     }
     if search {
         // The search page picks for this song until it's left.
-        app.xfer.picking = Some(at);
-        app.xfer.pick = None;
+        let st = setup_mut(app, service);
+        st.picking = Some(at);
+        st.pick = None;
         app.actions.push(Action::Go(Page::Search(query)));
         return;
     }
     if let Some(k) = focus_to {
-        app.xfer.focus = Some(k);
-        app.xfer.pick = None;
+        let st = setup_mut(app, service);
+        st.focus = Some(k);
+        st.pick = None;
         return;
     }
     if let Some(i) = edit {
-        app.xfer.focus = xfer.edit_match(&app.backend, i);
-        app.xfer.pick = None;
-        app.xfer.show_matched = false;
+        let focus = xfer.edit_match(&app.backend, i);
+        let st = setup_mut(app, service);
+        st.focus = focus;
+        st.pick = None;
+        st.show_matched = false;
         return;
     }
     let now = ui.input(|i| i.time);
-    if (back || decision.is_some() || finish) && now - app.xfer.decided_at < 0.4 {
+    if (back || decision.is_some() || finish) && now - setup_ref(app, service).decided_at < 0.4 {
         return;
     }
     if back || decision.is_some() {
-        app.xfer.decided_at = now;
+        setup_mut(app, service).decided_at = now;
     }
     if back {
-        app.xfer.focus = Some(at - 1);
-        app.xfer.pick = None;
+        let st = setup_mut(app, service);
+        st.focus = Some(at - 1);
+        st.pick = None;
     } else if let Some(d) = decision {
-        app.xfer.focus = next;
+        let st = setup_mut(app, service);
+        st.focus = next;
+        st.pick = None;
         xfer.decide(at, d);
-        app.xfer.pick = None;
     } else if finish {
         xfer.finish_review();
     }
 }
 
-/// On the search page while choosing a match: which Spotify song it's for, and the way
+fn picking_service(app: &App) -> Option<(Service, usize)> {
+    if let Some(at) = setup_ref(app, app.active_transfer).picking {
+        return Some((app.active_transfer, at));
+    }
+    [Service::Spotify, Service::SoundCloud].into_iter().find_map(|s| setup_ref(app, s).picking.map(|at| (s, at)))
+}
+
+/// On the search page while choosing a match: which song it's for, and the way
 /// back. Returns whether a match is being chosen.
 pub fn pick_banner(app: &mut App, ui: &mut Ui) -> bool {
-    let Some(at) = app.xfer.picking else { return false };
+    let Some((service, at)) = picking_service(app) else { return false };
+    let xfer = xfer_handle(app, service);
     let song = {
-        let guard = app.transfer.job.lock().unwrap();
+        let guard = xfer.job.lock().unwrap();
         guard.as_ref().filter(|j| j.phase == Phase::Review).and_then(|j| j.tracks.get(j.doubts.get(at)?.index).cloned())
     };
     let Some(sp) = song else {
         // The review ended meanwhile (cancelled, or finished elsewhere).
-        app.xfer.picking = None;
+        setup_mut(app, service).picking = None;
         return false;
     };
     let accent = app.accent_color();
@@ -1186,6 +1322,7 @@ pub fn pick_banner(app: &mut App, ui: &mut Ui) -> bool {
         });
     ui.add_space(6.0);
     if back {
+        app.active_transfer = service;
         app.actions.push(Action::Go(Page::Transfer));
     }
     true
@@ -1193,14 +1330,19 @@ pub fn pick_banner(app: &mut App, ui: &mut Ui) -> bool {
 
 /// A song was chosen on the search page: it becomes the match, and the review moves on.
 pub fn use_pick(app: &mut App, t: YtTrack) {
-    let Some(at) = app.xfer.picking.take() else { return };
-    app.transfer.decide_with(at, t);
+    let Some((service, _)) = picking_service(app) else { return };
+    let Some(at) = setup_mut(app, service).picking.take() else { return };
+    let xfer = xfer_handle(app, service);
+    xfer.decide_with(at, t);
     // Back on the next song still to check (after this one, then from the top).
-    app.xfer.focus = app.transfer.job.lock().unwrap().as_ref().and_then(|j| {
+    let focus = xfer.job.lock().unwrap().as_ref().and_then(|j| {
         let n = j.doubts.len();
         (at + 1..n).chain(0..at.min(n)).find(|&k| j.doubts[k].decision.is_none())
     });
-    app.xfer.pick = None;
+    let st = setup_mut(app, service);
+    st.focus = focus;
+    st.pick = None;
+    app.active_transfer = service;
     app.go(Page::Transfer);
 }
 
@@ -1252,7 +1394,8 @@ fn candidate_row(ui: &mut Ui, t: &YtTrack, video: bool, current: bool, selected:
 // ---------------------------------------------------------------------- 4. done
 
 fn done(app: &mut App, ui: &mut Ui) {
-    let xfer = app.transfer.clone();
+    let service = app.active_transfer;
+    let xfer = xfer_handle(app, service);
     let accent = app.accent_color();
     let guard = xfer.job.lock().unwrap();
     let Some(job) = guard.as_ref() else { return };
@@ -1369,14 +1512,16 @@ fn done(app: &mut App, ui: &mut Ui) {
     }
     if another {
         xfer.dismiss();
-        app.xfer.picked = None;
-        app.xfer.link.clear();
-        app.xfer.name_for = None;
+        let st = setup_mut(app, service);
+        st.picked = None;
+        st.link.clear();
+        st.name_for = None;
     }
 }
 
 fn failed(app: &mut App, ui: &mut Ui, e: &str) {
-    let xfer = app.transfer.clone();
+    let service = app.active_transfer;
+    let xfer = xfer_handle(app, service);
     ui.add_space(6.0);
     breadcrumb(app, ui);
     page_title(ui, crate::tr!("transfer-stopped"));
@@ -1406,43 +1551,62 @@ fn failed(app: &mut App, ui: &mut Ui, e: &str) {
 
 /// Settings › Import.
 pub fn settings_section(app: &mut App, ui: &mut Ui) {
-    let xfer = app.transfer.clone();
-    xfer.ensure_account(&app.backend);
-    let account = xfer.account.lock().unwrap().clone();
-    let mut open = false;
+    let mut open_service = None;
     section(ui, crate::tr!("transfer-import"), None, None, |ui| {
-        if !filter_show(ui, &format!("{} {}", crate::tr!("transfer-title"), crate::tr!("transfer-intro"))) {
-            return;
+        let mut shown = 0;
+        for service in [Service::Spotify, Service::SoundCloud] {
+            let xfer = xfer_handle(app, service);
+            xfer.ensure_account(&app.backend);
+            let account = xfer.account.lock().unwrap().clone();
+            let title = title_of(service);
+            if !filter_show(ui, &format!("{title} {}", crate::tr!("transfer-intro"))) {
+                continue;
+            }
+            if shown > 0 {
+                super::pages::divider(ui);
+            }
+            shown += 1;
+            let w = ui.available_width();
+            let (rect, _) = ui.allocate_exact_size(vec2(w, 78.0), Sense::hover());
+            let b = Rect::from_min_size(pos2(rect.left(), rect.center().y - 22.0), vec2(44.0, 44.0));
+            service_badge(ui, b, service);
+            let x = b.right() + 16.0;
+            let tw = rect.right() - x - 120.0;
+            ui.painter().text(pos2(x, rect.center().y - 10.0), Align2::LEFT_CENTER, title, theme::semibold(14.5), theme::text());
+            let intro = crate::tr!("transfer-intro");
+            let g = widgets::galley_wrapped(ui, intro, theme::regular(12.5), theme::text_dim(), tw, 2);
+            let pos = pos2(x, rect.center().y + 2.0);
+            widgets::galley_tipped(ui, pos, g, theme::text_dim(), intro);
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::right_to_left(egui::Align::Center)));
+            if pill(&mut child, crate::tr!("settings-open"), None, true).clicked() {
+                open_service = Some(service);
+            }
+            super::pages::divider(ui);
+            account_row(app, ui, service, &account, false);
         }
-        let w = ui.available_width();
-        let (rect, _) = ui.allocate_exact_size(vec2(w, 78.0), Sense::hover());
-        let b = Rect::from_min_size(pos2(rect.left(), rect.center().y - 22.0), vec2(44.0, 44.0));
-        badge(ui, b);
-        let x = b.right() + 16.0;
-        let tw = rect.right() - x - 120.0;
-        ui.painter().text(pos2(x, rect.center().y - 10.0), Align2::LEFT_CENTER, crate::tr!("transfer-title"), theme::semibold(14.5), theme::text());
-        let intro = crate::tr!("transfer-intro");
-        let g = widgets::galley_wrapped(ui, intro, theme::regular(12.5), theme::text_dim(), tw, 2);
-        let pos = pos2(x, rect.center().y + 2.0);
-        widgets::galley_tipped(ui, pos, g, theme::text_dim(), intro);
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::right_to_left(egui::Align::Center)));
-        open = pill(&mut child, crate::tr!("settings-open"), None, true).clicked();
-        super::pages::divider(ui);
-        spotify_account_row(app, ui, &account, false);
     });
-    if open {
+    if let Some(service) = open_service {
+        app.active_transfer = service;
         app.actions.push(Action::Go(Page::Transfer));
     }
+}
+
+fn sidebar_service(app: &App, now: f64) -> Option<Service> {
+    let check = |s: Service| match xfer_handle(app, s).job.lock().unwrap().as_ref().map(|j| &j.phase) {
+        None => false,
+        Some(Phase::Done) => setup_ref(app, s).done_at.is_none_or(|t| now - t < DONE_LINGER),
+        Some(_) => true,
+    };
+    if check(app.active_transfer) {
+        return Some(app.active_transfer);
+    }
+    [Service::Spotify, Service::SoundCloud].into_iter().find(|&s| check(s))
 }
 
 /// Whether the sidebar shows the transfer card: while it runs, waits or failed, and for
 /// a few seconds after it finishes (the summary stays on the transfer page).
 pub fn sidebar_visible(app: &App, now: f64) -> bool {
-    match app.transfer.job.lock().unwrap().as_ref().map(|j| &j.phase) {
-        None => false,
-        Some(Phase::Done) => app.xfer.done_at.is_none_or(|t| now - t < DONE_LINGER),
-        Some(_) => true,
-    }
+    sidebar_service(app, now).is_some()
 }
 
 /// Seconds the "Done" card stays in the sidebar.
@@ -1450,8 +1614,10 @@ const DONE_LINGER: f64 = 6.0;
 
 /// The card above Settings in the sidebar while a transfer runs, waits or just finished.
 pub fn sidebar_card(app: &mut App, ui: &mut Ui, collapsed: bool, fade: f32, icon_x: f32) {
+    let Some(service) = sidebar_service(app, ui.input(|i| i.time)) else { return };
+    let xfer = xfer_handle(app, service);
     let (frac, status, needs_review) = {
-        let guard = app.transfer.job.lock().unwrap();
+        let guard = xfer.job.lock().unwrap();
         let Some(job) = guard.as_ref() else { return };
         let (frac, status) = match &job.phase {
             Phase::Reading => (0.0, crate::tr!("transfer-reading").to_owned()),
@@ -1471,9 +1637,10 @@ pub fn sidebar_card(app: &mut App, ui: &mut Ui, collapsed: bool, fade: f32, icon
         (frac, status, matches!(job.phase, Phase::Review))
     };
     let accent = app.accent_color();
+    let short = short_title_of(service);
     ui.add_space(6.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 58.0), Sense::click());
-    let mut resp = named(resp, crate::tr!("transfer-short-title")).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let mut resp = named(resp, short).on_hover_cursor(egui::CursorIcon::PointingHand);
     if collapsed {
         resp = resp.on_hover_text(crate::tr!("transfer-sidebar-status", status = status.as_str()));
     } else if needs_review {
@@ -1483,21 +1650,22 @@ pub fn sidebar_card(app: &mut App, ui: &mut Ui, collapsed: bool, fade: f32, icon
     ui.painter().rect_filled(rect, 12.0, theme::glass(0.06 + 0.04 * h));
     ui.painter().rect_stroke(rect, 12.0, egui::Stroke::new(1.0, theme::glass(0.10)), egui::StrokeKind::Inside);
     let b = Rect::from_center_size(pos2(rect.left() + icon_x, rect.top() + 22.0), vec2(20.0, 20.0));
-    badge(ui, b);
+    service_badge(ui, b, service);
     if fade > 0.0 {
         let c = theme::with_alpha(theme::text(), fade);
         let st = ui.painter().text(pos2(rect.right() - 12.0, rect.top() + 22.0), Align2::RIGHT_CENTER, &status, theme::regular(12.0), theme::with_alpha(if needs_review { accent } else { theme::text_dim() }, fade));
-        text_at(ui, pos2(rect.left() + 48.0, rect.top() + 14.0), crate::tr!("transfer-short-title"), theme::semibold(13.0), c, st.left() - rect.left() - 56.0);
+        text_at(ui, pos2(rect.left() + 48.0, rect.top() + 14.0), short, theme::semibold(13.0), c, st.left() - rect.left() - 56.0);
     }
     let bar = Rect::from_min_max(pos2(rect.left() + 12.0, rect.bottom() - 14.0), pos2(rect.right() - 12.0, rect.bottom() - 10.0));
     ui.painter().rect_filled(bar, 2.0, theme::glass(0.14));
     ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * frac.clamp(0.0, 1.0), bar.height())), 2.0, accent);
     if resp.clicked() {
+        app.active_transfer = service;
         app.actions.push(Action::Go(Page::Transfer));
     }
 }
 
-/// Once a frame: tell the user when the transfer needs them or finished.
+/// Once a frame: tell the user when any transfer needs them or finished.
 pub fn poll(app: &mut App, ctx: &egui::Context, now: f64) {
     // Dev hook: YTM_TRANSFER_LINK=<link> fills in the playlist link.
     if !app.xfer.dev
@@ -1506,39 +1674,43 @@ pub fn poll(app: &mut App, ctx: &egui::Context, now: f64) {
     {
         app.xfer.link = l.to_owned();
     }
-    let (phase, name, doubts) = {
-        let guard = app.transfer.job.lock().unwrap();
-        match guard.as_ref() {
-            Some(j) => (Some(j.phase.clone()), j.name.clone(), j.doubts.len()),
-            None => (None, String::new(), 0),
-        }
-    };
-    if let Some(t) = app.xfer.done_at.filter(|_| phase == Some(Phase::Done)) {
-        // Redraw once more when the card is due to leave.
-        if now - t < DONE_LINGER {
-            ctx.request_repaint_after(std::time::Duration::from_secs_f64(DONE_LINGER - (now - t) + 0.05));
-        }
-    }
-    if phase == app.xfer.seen {
-        return;
-    }
-    app.xfer.done_at = (phase == Some(Phase::Done)).then_some(now);
-    if phase != Some(Phase::Review) {
-        app.xfer.reviewing = false;
-    }
-    let on_page = app.page == Page::Transfer;
-    match &phase {
-        Some(Phase::Review) if !on_page => app.toast(crate::tr!("transfer-review-notice", count = fmt_n(doubts))),
-        Some(Phase::Done) => {
-            // Liked Music and the sidebar's playlists changed.
-            app.request_library();
-            app.request_liked(true);
-            if !on_page {
-                app.toast(crate::tr!("transfer-complete-notice", name = name.as_str()));
+    for service in [Service::Spotify, Service::SoundCloud] {
+        let xfer = xfer_handle(app, service);
+        let (phase, name, doubts) = {
+            let guard = xfer.job.lock().unwrap();
+            match guard.as_ref() {
+                Some(j) => (Some(j.phase.clone()), j.name.clone(), j.doubts.len()),
+                None => (None, String::new(), 0),
+            }
+        };
+        if let Some(t) = setup_ref(app, service).done_at.filter(|_| phase == Some(Phase::Done)) {
+            // Redraw once more when the card is due to leave.
+            if now - t < DONE_LINGER {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(DONE_LINGER - (now - t) + 0.05));
             }
         }
-        Some(Phase::Failed(_)) if !on_page => app.toast(crate::tr!("transfer-failed-notice")),
-        _ => {}
+        if phase == setup_ref(app, service).seen {
+            continue;
+        }
+        let st = setup_mut(app, service);
+        st.done_at = (phase == Some(Phase::Done)).then_some(now);
+        if phase != Some(Phase::Review) {
+            st.reviewing = false;
+        }
+        let on_page = app.page == Page::Transfer && app.active_transfer == service;
+        match &phase {
+            Some(Phase::Review) if !on_page => app.toast(crate::tr!("transfer-review-notice", count = fmt_n(doubts))),
+            Some(Phase::Done) => {
+                // Liked Music and the sidebar's playlists changed.
+                app.request_library();
+                app.request_liked(true);
+                if !on_page {
+                    app.toast(crate::tr!("transfer-complete-notice", name = name.as_str()));
+                }
+            }
+            Some(Phase::Failed(_)) if !on_page => app.toast(crate::tr!("transfer-failed-notice")),
+            _ => {}
+        }
+        setup_mut(app, service).seen = phase;
     }
-    app.xfer.seen = phase;
 }
