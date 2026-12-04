@@ -1,11 +1,12 @@
-//! Copy a Spotify playlist, or Liked Songs, into YouTube Music (spot2ytm, built in).
+//! Copy a Spotify or SoundCloud playlist, or Liked Songs, into YouTube Music.
 //!
 //! A transfer runs on the network runtime while the app keeps playing: read the
-//! Spotify playlist, search YouTube Music for every song a few at a time, search the
+//! source playlist, search YouTube Music for every song a few at a time, search the
 //! doubtful ones again, let the user review what's still doubtful, then create a
 //! private playlist or like the songs. The UI reads the shared [`Job`] each frame.
 //! Progress is saved as it goes, so quitting or losing the connection never repeats work.
 
+pub mod soundcloud;
 pub mod spotify;
 
 use std::collections::HashSet;
@@ -21,6 +22,43 @@ use crate::model::Track as YtTrack;
 use crate::ytm;
 use crate::ytmapi::Api;
 use spotify::{Source, Track};
+
+/// Which music service the transfer reads from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Service {
+    Spotify,
+    SoundCloud,
+}
+
+impl Service {
+    fn vault(self) -> &'static str {
+        match self {
+            Self::Spotify => VAULT,
+            Self::SoundCloud => "soundcloud oauth_token",
+        }
+    }
+
+    fn dir_name(self) -> &'static str {
+        match self {
+            Self::Spotify => "transfers",
+            Self::SoundCloud => "transfers-soundcloud",
+        }
+    }
+
+    fn profile_dir(self) -> &'static str {
+        match self {
+            Self::Spotify => "webview-spotify",
+            Self::SoundCloud => "webview-soundcloud",
+        }
+    }
+
+    pub fn login_site(self) -> crate::login::Site {
+        match self {
+            Self::Spotify => crate::login::Site::Spotify,
+            Self::SoundCloud => crate::login::Site::SoundCloud,
+        }
+    }
+}
 
 /// Doubtful songs looked up at once for review (two signed-in searches each). More gets
 /// the account rate limited on long lists.
@@ -120,12 +158,12 @@ pub struct Job {
     pub name: String,
     pub dest: Dest,
     pub phase: Phase,
-    /// Spotify songs read, of the total.
+    /// Source songs read, of the total.
     pub read: (usize, usize),
     pub read_secs: Option<f32>,
     pub tracks: Vec<Track>,
     pub results: Vec<Search>,
-    /// Removed songs and podcast episodes in the Spotify playlist.
+    /// Removed songs and podcast episodes in the source playlist.
     pub not_songs: usize,
     /// When the current search pass started, and how many songs it had left then.
     search_started: Option<(Instant, usize)>,
@@ -171,14 +209,14 @@ impl Job {
     }
 }
 
-/// Whether a Spotify playlist is someone's liked songs under another name, which the
+/// Whether a playlist is someone's liked songs under another name, which the
 /// transfer offers to add to Liked Music instead of a playlist.
 pub fn is_likes(name: &str) -> bool {
     let n = name.trim().to_lowercase();
     matches!(n.as_str(), "liked songs" | "likes")
 }
 
-/// The Spotify side: the signed-in account and its library.
+/// The source side: the signed-in account and its library.
 #[derive(Clone)]
 pub enum Account {
     /// Signed in, not read yet (read when the transfer page or Settings first shows it).
@@ -203,11 +241,12 @@ pub struct Resumable {
 pub type Lookup = (String, Option<Result<spotify::Entry, String>>);
 
 pub struct Transfer {
+    pub service: Service,
     pub job: Mutex<Option<Job>>,
     pub account: Mutex<Account>,
     pub resumable: Mutex<Option<Resumable>>,
     pub lookup: Mutex<Option<Lookup>>,
-    /// Spotify sign-in window open.
+    /// Sign-in window open.
     pub signing_in: AtomicBool,
     /// Bumped on every sign-in or sign-out, so a slow account read can't undo a newer one.
     account_gen: std::sync::atomic::AtomicU64,
@@ -242,9 +281,14 @@ const SAVED_VERSION: u32 = 1;
 
 impl Transfer {
     pub fn new(data_dir: &Path, wake: Arc<dyn Fn() + Send + Sync>) -> Arc<Self> {
+        Self::new_for(Service::Spotify, data_dir, wake)
+    }
+
+    pub fn new_for(service: Service, data_dir: &Path, wake: Arc<dyn Fn() + Send + Sync>) -> Arc<Self> {
         let this = Arc::new(Self {
+            service,
             job: Mutex::new(None),
-            account: Mutex::new(if crate::vault::get(VAULT, data_dir).is_some() { Account::Unknown } else { Account::SignedOut }),
+            account: Mutex::new(if crate::vault::get(service.vault(), data_dir).is_some() { Account::Unknown } else { Account::SignedOut }),
             lookup: Mutex::new(None),
             resumable: Mutex::new(None),
             signing_in: AtomicBool::new(false),
@@ -260,13 +304,13 @@ impl Transfer {
     }
 
     fn dir(&self) -> PathBuf {
-        self.data_dir.join("transfers")
+        self.data_dir.join(self.service.dir_name())
     }
 
     fn find_resumable(&self) -> Option<Resumable> {
         let newest = std::fs::read_dir(self.dir()).ok()?.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "json")).max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok())?;
         let s: Saved = serde_json::from_slice(&std::fs::read(newest.path()).ok()?).ok()?;
-        let source = if s.key == "liked" { Source::Liked } else { Source::Playlist(s.key.clone()) };
+        let source = Source::parse_key(&s.key);
         Some(Resumable {
             source,
             name: s.name,
@@ -284,11 +328,11 @@ impl Transfer {
         self.job.lock().unwrap().as_ref().is_some_and(|j| j.phase.running())
     }
 
-    /// Sign the Spotify side in or out; `None` signs out.
-    pub fn set_cookie(self: &Arc<Self>, sp_dc: Option<String>, rt: &crate::backend::Backend) {
-        match sp_dc {
+    /// Sign the source service in or out; `None` signs out.
+    pub fn set_cookie(self: &Arc<Self>, cookie: Option<String>, rt: &crate::backend::Backend) {
+        match cookie {
             Some(c) => {
-                if let Err(e) = crate::vault::set(VAULT, &self.data_dir, c.as_bytes()) {
+                if let Err(e) = crate::vault::set(self.service.vault(), &self.data_dir, c.as_bytes()) {
                     *self.account.lock().unwrap() = Account::Failed(crate::tr!("transfer-error-save-sign-in", error = e.to_string()));
                     return;
                 }
@@ -296,23 +340,23 @@ impl Transfer {
             }
             None => {
                 self.account_gen.fetch_add(1, Ordering::Relaxed);
-                crate::vault::delete(VAULT, &self.data_dir);
+                crate::vault::delete(self.service.vault(), &self.data_dir);
                 crate::login::forget(&self.spotify_profile());
                 *self.account.lock().unwrap() = Account::SignedOut;
             }
         }
     }
 
-    /// Where the Spotify sign-in window keeps its browser profile.
+    /// Where the sign-in window keeps its browser profile.
     pub fn spotify_profile(&self) -> PathBuf {
-        self.data_dir.join("webview-spotify")
+        self.data_dir.join(self.service.profile_dir())
     }
 
     fn cookie(&self) -> Option<String> {
-        crate::vault::get(VAULT, &self.data_dir).and_then(|b| String::from_utf8(b).ok())
+        crate::vault::get(self.service.vault(), &self.data_dir).and_then(|b| String::from_utf8(b).ok())
     }
 
-    /// Read the signed-in Spotify account and its playlists.
+    /// Read the signed-in account and its playlists.
     pub fn load_account(self: &Arc<Self>, rt: &crate::backend::Backend) {
         let Some(cookie) = self.cookie() else {
             *self.account.lock().unwrap() = Account::SignedOut;
@@ -322,11 +366,18 @@ impl Transfer {
         let generation = self.account_gen.fetch_add(1, Ordering::Relaxed) + 1;
         let this = self.clone();
         rt.spawn(async move {
-            let res = async {
-                let client = spotify::Client::connect(Some(&cookie), &this.data_dir).await?;
-                client.account().await
-            }
-            .await;
+            let res = match this.service {
+                Service::Spotify => async {
+                    let client = spotify::Client::connect(Some(&cookie), &this.data_dir).await?;
+                    client.account().await
+                }
+                .await,
+                Service::SoundCloud => async {
+                    let client = soundcloud::Client::connect(Some(&cookie), &this.data_dir).await?;
+                    client.account().await
+                }
+                .await,
+            };
             let mut account = this.account.lock().unwrap();
             if this.account_gen.load(Ordering::Relaxed) != generation {
                 return; // signed out or in again meanwhile
@@ -334,11 +385,11 @@ impl Transfer {
             *account = match res {
                 Ok(a) => Account::SignedIn { name: a.name, library: a.library },
                 Err(e) if e.is::<spotify::SignedOut>() => {
-                    crate::vault::delete(VAULT, &this.data_dir);
+                    crate::vault::delete(this.service.vault(), &this.data_dir);
                     Account::Failed(e.to_string())
                 }
                 Err(e) => {
-                    log::warn!("spotify account: {e:#}");
+                    log::warn!("{:?} account: {e:#}", this.service);
                     Account::Failed(crate::tr!("transfer-error-read-library", error = e.to_string()))
                 }
             };
@@ -357,12 +408,17 @@ impl Transfer {
     /// Look up a pasted playlist link (once per link), so the page can show what it is.
     pub fn look_up(self: &Arc<Self>, rt: &crate::backend::Backend, link: &str) {
         let link = link.trim().to_owned();
+        let service = self.service;
+        let parse = |s: &str| match service {
+            Service::Spotify => Source::parse(s),
+            Service::SoundCloud => soundcloud::parse_source(s),
+        };
         {
             let mut slot = self.lookup.lock().unwrap();
             if slot.as_ref().is_some_and(|(l, _)| *l == link) {
                 return;
             }
-            let source = match Source::parse(&link) {
+            let source = match parse(&link) {
                 Ok(s) => s,
                 Err(e) => {
                     *slot = (!link.is_empty()).then(|| (link, Some(Err(e.to_string()))));
@@ -378,12 +434,20 @@ impl Transfer {
         }
         let this = self.clone();
         rt.spawn(async move {
-            let res = async {
-                let Source::Playlist(id) = Source::parse(&link)? else { unreachable!() };
-                let client = spotify::Client::connect(this.cookie().as_deref(), &this.data_dir).await?;
-                client.playlist_info(&id).await
+            let res = match service {
+                Service::Spotify => async {
+                    let Source::Playlist(id) = Source::parse(&link)? else { unreachable!() };
+                    let client = spotify::Client::connect(this.cookie().as_deref(), &this.data_dir).await?;
+                    client.playlist_info(&id).await
+                }
+                .await,
+                Service::SoundCloud => async {
+                    let Source::Playlist(id) = soundcloud::parse_source(&link)? else { unreachable!() };
+                    let client = soundcloud::Client::connect(this.cookie().as_deref(), &this.data_dir).await?;
+                    client.playlist_info(&id).await
+                }
+                .await,
             }
-            .await
             .map_err(|e| e.to_string());
             let mut slot = this.lookup.lock().unwrap();
             if slot.as_ref().is_some_and(|(l, _)| *l == link) {
@@ -535,7 +599,7 @@ impl Transfer {
                         *guard = None;
                     }
                     Err(e) => {
-                        log::warn!("spotify transfer: {e:#}");
+                        log::warn!("{:?} transfer: {e:#}", this.service);
                         let saved = !job.tracks.is_empty();
                         job.phase = Phase::Failed(if saved { crate::tr!("transfer-error-progress-saved", error = e.to_string()) } else { e.to_string() });
                         drop(guard);
@@ -548,7 +612,16 @@ impl Transfer {
     }
 
     fn path(&self, source: &Source) -> PathBuf {
-        self.dir().join(format!("{}.json", source.key()))
+        let key = source.key();
+        let name = if key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+            key.to_owned()
+        } else {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            key.hash(&mut h);
+            format!("url-{:016x}", h.finish())
+        };
+        self.dir().join(format!("{name}.json"))
     }
 
     fn forget(&self, source: &Source) {
@@ -625,7 +698,7 @@ impl Transfer {
         anyhow::ensure!(api.account().is_some(), crate::tr!("transfer-youtube-sign-in"));
         let source = self.with_job(|j| j.source.clone());
 
-        // ---- read the Spotify side, or pick up saved progress (for the same destination)
+        // ---- read the source side, or pick up saved progress (for the same destination)
         let dest = self.with_job(|j| j.dest.clone());
         match self.load_saved(&source).filter(|s| s.dest == dest) {
             Some(s) => self.with_job(|j| {
@@ -643,16 +716,26 @@ impl Transfer {
                 let t = Instant::now();
                 let cookie = self.cookie();
                 anyhow::ensure!(cookie.is_some() || source != Source::Liked, crate::tr!("transfer-error-liked-signed-out"));
-                let client = spotify::Client::connect(cookie.as_deref(), &self.data_dir).await?;
                 let progress = |done: usize, total: usize| {
                     self.with_job(|j| j.read = (done, total));
                     self.wake();
                 };
-                let playlist = match &source {
-                    Source::Playlist(id) => client.playlist(id, progress).await?,
-                    Source::Liked => client.liked(progress).await?,
+                let mut playlist = match self.service {
+                    Service::Spotify => {
+                        let client = spotify::Client::connect(cookie.as_deref(), &self.data_dir).await?;
+                        match &source {
+                            Source::Playlist(id) => client.playlist(id, progress).await?,
+                            Source::Liked => client.liked(progress).await?,
+                        }
+                    }
+                    Service::SoundCloud => {
+                        let client = soundcloud::Client::connect(cookie.as_deref(), &self.data_dir).await?;
+                        match &source {
+                            Source::Playlist(id) => client.playlist(id, progress).await?,
+                            Source::Liked => client.liked(progress).await?,
+                        }
+                    }
                 };
-                let mut playlist = playlist;
                 // Dev hook: YTM_TRANSFER_LIMIT=<n> keeps the first n songs.
                 if let Some(n) = std::env::var("YTM_TRANSFER_LIMIT").ok().and_then(|n| n.parse().ok()) {
                     playlist.tracks.truncate(n);
@@ -752,7 +835,10 @@ impl Transfer {
         self.wake();
         let (ids, picked, dest) = self.with_job(|j| {
             if j.dest == Dest::Playlist(String::new()) {
-                j.dest = Dest::Playlist(crate::tr!("transfer-from-spotify", name = j.name.as_str()));
+                j.dest = Dest::Playlist(match self.service {
+                    Service::Spotify => crate::tr!("transfer-from-spotify", name = j.name.as_str()),
+                    Service::SoundCloud => crate::tr!("transfer-from-soundcloud", name = j.name.as_str()),
+                });
             }
             let mut seen = HashSet::new();
             let ids: Vec<String> = j.results.iter().filter_map(Search::track).filter(|t| seen.insert(t.id.clone())).map(|t| t.id.clone()).collect();
@@ -871,7 +957,7 @@ impl Transfer {
     }
 
     /// Like every song that isn't liked yet, oldest first, so Liked Music ends up in
-    /// Spotify's order (newest at the top). Returns how many were liked before the
+    /// the source's order (newest at the top). Returns how many were liked before the
     /// transfer. Resuming skips what's liked by then, this transfer's likes included.
     async fn like_all(&self, api: &Api, ids: &[String]) -> Result<usize> {
         // Not beside likes or unlikes of a selection in the app: they'd undo each other.
@@ -1006,7 +1092,7 @@ fn signed_out(e: &anyhow::Error) -> bool {
 }
 
 /// What to search for, best first: the plain title and the main artist, the way a
-/// person types it ("GO The Kid LAROI"), then everything Spotify lists. YouTube Music
+/// person types it ("GO The Kid LAROI"), then everything the source lists. YouTube Music
 /// answers a query full of "(feat. ...)" and every featured artist with the featured
 /// artist's other songs, not the song.
 fn queries(t: &Track) -> Vec<String> {
@@ -1029,7 +1115,7 @@ fn plain_title(s: &str) -> &str {
     }
 }
 
-/// The best song result for a Spotify track, and whether it's surely the same song.
+/// The best song result for a track, and whether it's surely the same song.
 /// YouTube's top hit is sometimes another song by the same artist or someone's cover,
 /// so the first five of each search are ranked by title and artist and the top hit only
 /// wins ties. The fuller query runs only when the plain one finds nothing sure.
@@ -1106,7 +1192,7 @@ fn title_matches(hit: &YtTrack, t: &Track) -> bool {
 
 /// 4 for the same title, 3 for one a letter or so off ("Mais Que Nada" for "Mas Que
 /// Nada"), 2 when one holds the other. YouTube writes Japanese and other titles as
-/// "はつこい - Hatsukoi": either half may be the Spotify title.
+/// "はつこい - Hatsukoi": either half may be the source title.
 fn title_score(hit: &YtTrack, t: &Track) -> i32 {
     let want = base_title(&t.name);
     let parts = std::iter::once(hit.title.as_str()).chain(hit.title.split(" - "));
@@ -1195,7 +1281,7 @@ fn norm(s: &str) -> String {
     s.replace('&', "and").nfkd().filter(|c| !('\u{300}'..='\u{36f}').contains(c) && c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
 }
 
-/// Versions that aren't the original recording unless the Spotify title says so.
+/// Versions that aren't the original recording unless the source title says so.
 const VARIANTS: &[&str] = &[
     "remix", "edit", "mix", "live", "karaoke", "instrumental", "cover", "sped up", "slowed", "acoustic", "version", "made famous", "originally performed", "in the style of", "tribute", "tv size",
 ];
@@ -1215,10 +1301,10 @@ fn score(hit: &YtTrack, t: &Track) -> i32 {
         _ if too_long_or_short(hit, t) => -3,
         _ => 0,
     };
-    // A remix on Spotify should find that remix, and an original shouldn't find one.
-    let (spotify, youtube) = (t.name.to_lowercase(), hit.title.to_lowercase());
+    // A remix in the source should find that remix, and an original shouldn't find one.
+    let (source_title, youtube) = (t.name.to_lowercase(), hit.title.to_lowercase());
     for v in VARIANTS {
-        score += match (youtube.contains(v), spotify.contains(v)) {
+        score += match (youtube.contains(v), source_title.contains(v)) {
             (true, false) => -1,
             (true, true) => 1,
             _ => 0,
